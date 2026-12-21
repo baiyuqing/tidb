@@ -340,7 +340,7 @@ impl Client {
             Ok(request)
         };
         let request = build()?;
-        let response = match self.idle(&key) {
+        let response = match self.idle(&key).await {
             Some(mut sender) => {
                 match sender.send_request(request).await {
                     Ok(response) => (sender, response),
@@ -381,16 +381,18 @@ impl Client {
         })
     }
 
-    /// A kept-alive connection to `key`, if one is still open and ready.
-    fn idle(&self, key: &str) -> Option<SendRequest<Full<Bytes>>> {
-        let mut idle = self.0.idle.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let senders = idle.get_mut(key)?;
-        while let Some((sender, since)) = senders.pop() {
-            if since.elapsed() < IDLE_TIMEOUT && !sender.is_closed() && sender.is_ready() {
+    /// The last body can finish before Hyper polls for the next request.
+    /// Wait for the dispatcher without holding the pool lock.
+    async fn idle(&self, key: &str) -> Option<SendRequest<Full<Bytes>>> {
+        loop {
+            let (mut sender, since) = {
+                let mut idle = self.0.idle.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                idle.get_mut(key)?.pop()?
+            };
+            if since.elapsed() < IDLE_TIMEOUT && sender.ready().await.is_ok() {
                 return Some(sender);
             }
         }
-        None
     }
 
     fn put_idle(&self, key: String, sender: SendRequest<Full<Bytes>>) {
